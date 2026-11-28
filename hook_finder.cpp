@@ -7,59 +7,21 @@
 #include <stdlib.h>
 #include <string.h>
 
-/*
-    Instruction encoding (x86-64):
 
-        [REX] opcode ModRM [SIB] [disp8|disp32]
 
-        REX   0x40..0x4F   bit 2 = R (extends ModRM.reg)
-                           bit 1 = X (extends SIB.index)
-                           bit 0 = B (extends ModRM.rm or SIB.base)
-        ModRM mod(2) reg(3) rm(3)      mod == 3 means rm is a register
-        SIB   scale(2) index(3) base(3), present when mod != 3 and rm == 4
-              index 100b with REX.X clear means no index register
-              base  101b with mod == 0 means no base register, disp32 follows
-        disp  1 byte when mod == 1, 4 bytes when mod == 2,
-              4 bytes when mod == 0 and (rm == 5 or SIB.base == 5)
 
-    Sequence located:
 
-        add   R1, [M]           opcode 03, memory operand M
-        cmp   R1, R2            opcode 3B or 39, mod == 3
-        cmov  RD, {R1|R2}       opcode 0F 4x, mod == 3
-        mov   [M], RD           opcode 89, memory operand equal to M
 
-    Only a REX prefix is accepted before the opcode.
 
-    hook_cache.ini format:
 
-        [build]
-        timedatestamp=HEX
-        sizeofimage=HEX
-        checksum=HEX
 
-        [hook:NAME]
-        rva=HEX
-        bytes=HEX pairs, no separators: the first bytes at rva, read through
-              the source set by SetOriginalBytesSource, or as memory holds
-              them when none is set
-        base=DECIMAL register number, -1 for none
-        index=DECIMAL register number, -1 for none
-        scale=1|2|4|8
-        disp=DECIMAL
-        adddest=DECIMAL register number
-        storesrc=DECIMAL register number
-        addlen=DECIMAL
-        seqlen=DECIMAL
 
-    Entries are written only by MarkVerified and MarkFunctionVerified.
-*/
 
-#define SEARCH_WINDOW   32
-#define MAX_CANDIDATES  64
-#define MAX_HOOKS       16
+#define HOOK_FINDER_SEARCH_WINDOW   32
+#define HOOK_FINDER_MAX_CANDIDATES  64
+#define HOOK_FINDER_MAX_HOOKS       64
+#define HOOK_FINDER_CACHE_ENTRY_BYTES 512
 
-/* ---------------------------------------------------------------- logging */
 
 static LogFn global_log = NULL;
 
@@ -91,7 +53,6 @@ static void hexString(const unsigned char *p, int len, char *out, size_t outSize
     out[o] = 0;
 }
 
-/* ------------------------------------------------------------ hook state */
 
 typedef struct {
     char name[64];
@@ -100,7 +61,7 @@ typedef struct {
     int  used;
 } HookState;
 
-static HookState global_state[MAX_HOOKS];
+static HookState global_state[HOOK_FINDER_MAX_HOOKS];
 
 static void copyName(char *dst, size_t size, const char *src)
 {
@@ -109,10 +70,10 @@ static void copyName(char *dst, size_t size, const char *src)
 
 static HookState *stateForHook(const char *name)
 {
-    for (int i = 0; i < MAX_HOOKS; ++i)
+    for (int i = 0; i < HOOK_FINDER_MAX_HOOKS; ++i)
         if (global_state[i].used && strcmp(global_state[i].name, name) == 0)
             return &global_state[i];
-    for (int i = 0; i < MAX_HOOKS; ++i) {
+    for (int i = 0; i < HOOK_FINDER_MAX_HOOKS; ++i) {
         if (!global_state[i].used) {
             global_state[i].used = 1;
             global_state[i].disabled = 0;
@@ -136,7 +97,6 @@ int EnableLogOnFire(const char *name)
     return s ? !s->verified : 1;
 }
 
-/* --------------------------------------------------------- module access */
 
 typedef struct {
     unsigned int timeDateStamp;
@@ -172,7 +132,6 @@ static int moduleInfo(unsigned char **textPtr, size_t *textSize,
     return 0;
 }
 
-/* --------------------------------------------------------------- decoder */
 
 typedef struct {
     int mod, rm, hasSib, sib, dispLen;
@@ -289,7 +248,6 @@ static int operandScale(const Operand *m)
     return 1 << ((m->sib >> 6) & 3);
 }
 
-/* ------------------------------------------------------------ candidates */
 
 typedef struct {
     unsigned int rva;
@@ -298,8 +256,8 @@ typedef struct {
     int sequenceLength;
     int contiguous;
     Operand mem;
-    int addDestReg;
-    int storeSrcReg;
+    int addDestinationRegister;
+    int storeSourceRegister;
 } Candidate;
 
 static int findCandidates(unsigned char *text, size_t n, unsigned int textRva,
@@ -316,7 +274,7 @@ static int findCandidates(unsigned char *text, size_t n, unsigned int textRva,
         Decoded a = decodeOp(text + i, n - i, 0, 0x03, 0xFF);
         if (!a.len || a.mod == 3) continue;
 
-        size_t wEnd = (size_t)a.len + SEARCH_WINDOW;
+        size_t wEnd = (size_t)a.len + HOOK_FINDER_SEARCH_WINDOW;
         if (wEnd > n - i) wEnd = n - i;
 
         int r1 = a.reg, r2 = -1, rd = -1;
@@ -348,8 +306,6 @@ static int findCandidates(unsigned char *text, size_t n, unsigned int textRva,
             if (!sameOperand(&t.mem, &a.mem)) continue;
             if (t.reg != rd) continue;
 
-            /* A sequence starting with a REX prefix also decodes one byte
-               later as a valid sequence with different registers. */
             if (i < acceptedEnd) break;
 
             Candidate *c = &out[count++];
@@ -361,8 +317,8 @@ static int findCandidates(unsigned char *text, size_t n, unsigned int textRva,
                                  cmovOff == cmpOff + (size_t)cmpLen &&
                                  o == cmovOff + (size_t)cmovLen) ? 1 : 0;
             c->mem            = a.mem;
-            c->addDestReg     = r1;
-            c->storeSrcReg    = rd;
+            c->addDestinationRegister     = r1;
+            c->storeSourceRegister    = rd;
             acceptedEnd = i + o + (size_t)t.len;
             break;
         }
@@ -380,25 +336,23 @@ static size_t countOccurrences(const unsigned char *text, size_t n,
     return total;
 }
 
-/* ----------------------------------------------------------------- cache */
 
 typedef struct {
     char name[64];
     unsigned int rva;
-    unsigned char bytes[MAX_SEQ_BYTES];
+    unsigned char bytes[HOOK_FINDER_MAX_SEQUENCE_BYTES];
     int byteLen;
-    int baseReg, indexReg, scale;
+    int baseRegister, indexRegister, scale;
     long long disp;
     int addDest, storeSrc;
     int addLen, seqLen;
     int used;
 } CacheEntry;
 
-static CacheEntry  global_cache[MAX_HOOKS];
+static CacheEntry  global_cache[HOOK_FINDER_MAX_HOOKS];
 static int         global_cacheLoaded = 0;
 static WCHAR       global_cachePath[MAX_PATH];
 
-/* Set by SetCacheFolder. Empty until a caller names one. */
 static WCHAR global_cacheFolder[MAX_PATH];
 
 void SetCacheFolder(const char *folder)
@@ -410,10 +364,6 @@ void SetCacheFolder(const char *folder)
     global_cacheFolder[MAX_PATH - 1] = 0;
 }
 
-/*
-    The cache lives in the folder named by SetCacheFolder, or in
-    <game>\Mods\Cache when none is named.
-*/
 static int buildCachePath(void)
 {
     WCHAR cacheDir[MAX_PATH];
@@ -432,7 +382,6 @@ static int buildCachePath(void)
         WCHAR modsRoot[MAX_PATH];
         if (_snwprintf(modsRoot, MAX_PATH, L"%s\\Mods", exePath) < 0) return 0;
         if (_snwprintf(cacheDir, MAX_PATH, L"%s\\Mods\\Cache", exePath) < 0) return 0;
-        /* Each level must exist before the next can be created. */
         CreateDirectoryW(modsRoot, NULL);
         CreateDirectoryW(cacheDir, NULL);
     }
@@ -516,7 +465,7 @@ static void loadCache(const BuildIdentity *id)
                 int k = 0;
                 while (p[k] && p[k] != ']' && k < (int)sizeof(nameBuf) - 1) { nameBuf[k] = p[k]; k++; }
                 nameBuf[k] = 0;
-                for (int i = 0; i < MAX_HOOKS; ++i) {
+                for (int i = 0; i < HOOK_FINDER_MAX_HOOKS; ++i) {
                     if (!global_cache[i].used) {
                         global_cache[i].used = 1;
                         copyName(global_cache[i].name, sizeof(global_cache[i].name), nameBuf);
@@ -536,9 +485,9 @@ static void loadCache(const BuildIdentity *id)
                     else if (strcmp(key, "checksum") == 0)    cached.checkSum    = (unsigned int)strtoul(val, NULL, 16);
                 } else if (cur) {
                     if (strcmp(key, "rva") == 0)           cur->rva      = (unsigned int)strtoul(val, NULL, 16);
-                    else if (strcmp(key, "bytes") == 0)    cur->byteLen  = parseHexBytes(val, cur->bytes, MAX_SEQ_BYTES);
-                    else if (strcmp(key, "base") == 0)     cur->baseReg  = (int)strtol(val, NULL, 10);
-                    else if (strcmp(key, "index") == 0)    cur->indexReg = (int)strtol(val, NULL, 10);
+                    else if (strcmp(key, "bytes") == 0)    cur->byteLen  = parseHexBytes(val, cur->bytes, HOOK_FINDER_MAX_SEQUENCE_BYTES);
+                    else if (strcmp(key, "base") == 0)     cur->baseRegister  = (int)strtol(val, NULL, 10);
+                    else if (strcmp(key, "index") == 0)    cur->indexRegister = (int)strtol(val, NULL, 10);
                     else if (strcmp(key, "scale") == 0)    cur->scale    = (int)strtol(val, NULL, 10);
                     else if (strcmp(key, "disp") == 0)     cur->disp     = strtoll(val, NULL, 10);
                     else if (strcmp(key, "adddest") == 0)  cur->addDest  = (int)strtol(val, NULL, 10);
@@ -565,21 +514,26 @@ static void writeCache(const BuildIdentity *id)
 {
     if (!global_cachePath[0] && !buildCachePath()) return;
 
-    char body[8192];
-    int o = snprintf(body, sizeof(body),
+    const size_t bodySize = (size_t)(HOOK_FINDER_MAX_HOOKS + 1) * HOOK_FINDER_CACHE_ENTRY_BYTES;
+    char *body = (char *)malloc(bodySize);
+    if (!body) {
+        emitLog("hook_finder: no memory was left to write the cache file");
+        return;
+    }
+    int o = snprintf(body, bodySize,
                      "[build]\r\ntimedatestamp=%08X\r\nsizeofimage=%08X\r\nchecksum=%08X\r\n",
                      id->timeDateStamp, id->sizeOfImage, id->checkSum);
 
-    for (int i = 0; i < MAX_HOOKS && o > 0 && o < (int)sizeof(body); ++i) {
+    for (int i = 0; i < HOOK_FINDER_MAX_HOOKS && o > 0 && o < (int)bodySize; ++i) {
         if (!global_cache[i].used) continue;
-        char hex[MAX_SEQ_BYTES * 2 + 1];
+        char hex[HOOK_FINDER_MAX_SEQUENCE_BYTES * 2 + 1];
         hexString(global_cache[i].bytes, global_cache[i].byteLen, hex, sizeof(hex));
-        int n = snprintf(body + o, sizeof(body) - (size_t)o,
+        int n = snprintf(body + o, bodySize - (size_t)o,
                          "\r\n[hook:%s]\r\nrva=%08X\r\nbytes=%s\r\nbase=%d\r\nindex=%d\r\n"
                          "scale=%d\r\ndisp=%lld\r\nadddest=%d\r\nstoresrc=%d\r\n"
                          "addlen=%d\r\nseqlen=%d\r\n",
                          global_cache[i].name, global_cache[i].rva, hex,
-                         global_cache[i].baseReg, global_cache[i].indexReg, global_cache[i].scale,
+                         global_cache[i].baseRegister, global_cache[i].indexRegister, global_cache[i].scale,
                          global_cache[i].disp, global_cache[i].addDest, global_cache[i].storeSrc,
                          global_cache[i].addLen, global_cache[i].seqLen);
         if (n < 0) break;
@@ -591,24 +545,107 @@ static void writeCache(const BuildIdentity *id)
     if (h == INVALID_HANDLE_VALUE) {
         emitLog("hook_finder: cannot write the cache file, error %lu",
                 (unsigned long)GetLastError());
+        free(body);
         return;
     }
     DWORD written = 0;
     WriteFile(h, body, (DWORD)strlen(body), &written, NULL);
     CloseHandle(h);
+    free(body);
 }
 
 static CacheEntry *cacheEntry(const char *name)
 {
-    for (int i = 0; i < MAX_HOOKS; ++i)
+    for (int i = 0; i < HOOK_FINDER_MAX_HOOKS; ++i)
         if (global_cache[i].used && strcmp(global_cache[i].name, name) == 0)
             return &global_cache[i];
     return NULL;
 }
 
-/* ------------------------------------------------ bytes before patching */
 
-/* Set by SetOriginalBytesSource. NULL reads memory as it stands. */
+#define HOOK_FINDER_SECTIONS_MOST 96
+
+static INIT_ONCE            global_gameFileOnce = INIT_ONCE_STATIC_INIT;
+static HANDLE               global_gameFile = INVALID_HANDLE_VALUE;
+static IMAGE_SECTION_HEADER global_gameFileSections[HOOK_FINDER_SECTIONS_MOST];
+static int                  global_gameFileSectionCount = 0;
+
+static int readFileAt(HANDLE file, unsigned long long offset, void *out,
+                      DWORD length)
+{
+    OVERLAPPED at;
+    memset(&at, 0, sizeof(at));
+    at.Offset = (DWORD)offset;
+    at.OffsetHigh = (DWORD)(offset >> 32);
+    DWORD got = 0;
+    return ReadFile(file, out, length, &got, &at) && got == length;
+}
+
+static BOOL CALLBACK openGameFile(PINIT_ONCE once, PVOID parameter,
+                                  PVOID *context)
+{
+    (void)once; (void)parameter; (void)context;
+    unsigned char *base = (unsigned char *)GetModuleHandleW(NULL);
+    WCHAR path[MAX_PATH];
+    const DWORD length = GetModuleFileNameW(NULL, path, MAX_PATH);
+    if (!base || length == 0 || length >= MAX_PATH) return TRUE;
+    const IMAGE_DOS_HEADER *loadedDos = (const IMAGE_DOS_HEADER *)base;
+    const IMAGE_NT_HEADERS64 *loaded =
+        (const IMAGE_NT_HEADERS64 *)(base + loadedDos->e_lfanew);
+
+    HANDLE file = CreateFileW(path, GENERIC_READ,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE
+                                  | FILE_SHARE_DELETE,
+                              NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return TRUE;
+    IMAGE_DOS_HEADER dos;
+    IMAGE_NT_HEADERS64 nt;
+    memset(&dos, 0, sizeof(dos));
+    memset(&nt, 0, sizeof(nt));
+    int count = 0;
+    int usable = readFileAt(file, 0, &dos, sizeof(dos))
+              && dos.e_magic == IMAGE_DOS_SIGNATURE
+              && readFileAt(file, (unsigned long long)dos.e_lfanew, &nt,
+                            sizeof(nt))
+              && nt.Signature == IMAGE_NT_SIGNATURE
+              && nt.FileHeader.TimeDateStamp == loaded->FileHeader.TimeDateStamp
+              && nt.OptionalHeader.SizeOfImage == loaded->OptionalHeader.SizeOfImage;
+    if (usable) {
+        count = nt.FileHeader.NumberOfSections;
+        const unsigned long long sections = (unsigned long long)dos.e_lfanew
+            + offsetof(IMAGE_NT_HEADERS64, OptionalHeader)
+            + nt.FileHeader.SizeOfOptionalHeader;
+        usable = count > 0 && count <= HOOK_FINDER_SECTIONS_MOST
+              && readFileAt(file, sections, global_gameFileSections,
+                            (DWORD)(sizeof(IMAGE_SECTION_HEADER) * (size_t)count));
+    }
+    if (!usable) {
+        CloseHandle(file);
+        return TRUE;
+    }
+    global_gameFileSectionCount = count;
+    global_gameFile = file;
+    return TRUE;
+}
+
+int ReadGameFileBytes(unsigned int rva, unsigned char *out, size_t length)
+{
+    InitOnceExecuteOnce(&global_gameFileOnce, openGameFile, NULL, NULL);
+    if (global_gameFile == INVALID_HANDLE_VALUE || !length
+        || length > 0xFFFFFFFFu)
+        return 0;
+    for (int i = 0; i < global_gameFileSectionCount; ++i) {
+        const IMAGE_SECTION_HEADER *s = &global_gameFileSections[i];
+        if (rva < s->VirtualAddress) continue;
+        const unsigned long long into = (unsigned long long)rva - s->VirtualAddress;
+        if (into + length > s->SizeOfRawData) continue;
+        return readFileAt(global_gameFile, s->PointerToRawData + into, out,
+                          (DWORD)length);
+    }
+    return 0;
+}
+
+
 static OriginalBytesFn global_originalBytesSource = NULL;
 
 void SetOriginalBytesSource(OriginalBytesFn fn)
@@ -616,35 +653,39 @@ void SetOriginalBytesSource(OriginalBytesFn fn)
     global_originalBytesSource = fn;
 }
 
-/* The length bytes at address, read through the source set by
-   SetOriginalBytesSource, or as memory holds them when none is set, copied
-   into out. */
 static void readOriginalBytes(const unsigned char *address, size_t length,
                               unsigned char *out)
 {
+    const unsigned char *base = (const unsigned char *)GetModuleHandleW(NULL);
+    if (base && address >= base) {
+        const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+        const IMAGE_NT_HEADERS64 *nt =
+            (const IMAGE_NT_HEADERS64 *)(base + dos->e_lfanew);
+        const unsigned long long rva = (unsigned long long)(address - base);
+        if (rva + length <= nt->OptionalHeader.SizeOfImage
+            && ReadGameFileBytes((unsigned int)rva, out, length))
+            return;
+    }
     if (global_originalBytesSource) global_originalBytesSource(address, length, out);
     else memcpy(out, address, length);
 }
 
-/* 1 when the length bytes at address, read as readOriginalBytes reads them,
-   equal expected. Answers 0 for a length over MAX_SEQ_BYTES. */
 static int matchesOriginalBytes(const unsigned char *address,
                                 const unsigned char *expected, size_t length)
 {
-    unsigned char before[MAX_SEQ_BYTES];
-    if (length > MAX_SEQ_BYTES) return 0;
+    unsigned char before[HOOK_FINDER_MAX_SEQUENCE_BYTES];
+    if (length > HOOK_FINDER_MAX_SEQUENCE_BYTES) return 0;
     readOriginalBytes(address, length, before);
     return memcmp(before, expected, length) == 0;
 }
 
-/* ------------------------------------------------------------------- API */
 
 int Find(const Request *req, Site *out)
 {
     HookState *st = stateForHook(req->name);
     memset(out, 0, sizeof(*out));
-    out->baseReg = -1;
-    out->indexReg = -1;
+    out->baseRegister = -1;
+    out->indexRegister = -1;
 
     unsigned char *text = NULL, *imageBase = NULL;
     size_t textSize = 0;
@@ -669,29 +710,29 @@ int Find(const Request *req, Site *out)
             out->addLength      = ce->addLen;
             out->sequenceLength = ce->seqLen;
             out->fromCache      = 1;
-            out->baseReg        = ce->baseReg;
-            out->indexReg       = ce->indexReg;
+            out->baseRegister        = ce->baseRegister;
+            out->indexRegister       = ce->indexRegister;
             out->scale          = ce->scale;
             out->displacement   = ce->disp;
-            out->addDestReg     = ce->addDest;
-            out->storeSrcReg    = ce->storeSrc;
+            out->addDestinationRegister     = ce->addDest;
+            out->storeSourceRegister    = ce->storeSrc;
             out->originalLength = ce->byteLen;
             memcpy(out->originalBytes, ce->bytes, (size_t)ce->byteLen);
             return 1;
         }
-        emitLog("hook_finder [%s]: cache entry for rva %08X no longer matches "
-                "the bytes in memory; discarding it and searching again",
-                req->name, ce->rva);
+        emitLog("hook_finder [%s]: the cache entry no longer matches the "
+                "bytes in memory; discarding it and searching again",
+                req->name);
         ce->used = 0;
     }
 
-    if (req->fixedPattern && req->fixedPatternLen) {
+    if (req->fixedPattern && req->fixedPatternLength) {
         size_t hits = countOccurrences(text, textSize,
-                                       req->fixedPattern, req->fixedPatternLen);
+                                       req->fixedPattern, req->fixedPatternLength);
 
         if (hits == 1) {
-            for (size_t i = 0; i + req->fixedPatternLen <= textSize; ++i) {
-                if (memcmp(text + i, req->fixedPattern, req->fixedPatternLen) != 0)
+            for (size_t i = 0; i + req->fixedPatternLength <= textSize; ++i) {
+                if (memcmp(text + i, req->fixedPattern, req->fixedPatternLength) != 0)
                     continue;
                 Decoded a = decodeOp(text + i, textSize - i, 0, 0x03, 0xFF);
                 if (!a.len || a.mod == 3) {
@@ -705,24 +746,24 @@ int Find(const Request *req, Site *out)
                 c.rva = textRva + (unsigned int)i;
                 c.address = text + i;
                 c.addLength = a.len;
-                c.sequenceLength = (int)req->fixedPatternLen;
+                c.sequenceLength = (int)req->fixedPatternLength;
                 c.contiguous = 1;
                 c.mem = a.mem;
-                c.addDestReg = a.reg;
-                c.storeSrcReg = -1;
+                c.addDestinationRegister = a.reg;
+                c.storeSourceRegister = -1;
 
                 out->address        = c.address;
                 out->rva            = c.rva;
                 out->addLength      = c.addLength;
                 out->sequenceLength = c.sequenceLength;
-                out->baseReg        = operandBaseReg(&c.mem);
-                out->indexReg       = operandIndexReg(&c.mem);
+                out->baseRegister        = operandBaseReg(&c.mem);
+                out->indexRegister       = operandIndexReg(&c.mem);
                 out->scale          = operandScale(&c.mem);
                 out->displacement   = c.mem.disp;
-                out->addDestReg     = c.addDestReg;
-                out->storeSrcReg    = c.storeSrcReg;
-                out->originalLength = c.sequenceLength < MAX_SEQ_BYTES
-                                    ? c.sequenceLength : MAX_SEQ_BYTES;
+                out->addDestinationRegister     = c.addDestinationRegister;
+                out->storeSourceRegister    = c.storeSourceRegister;
+                out->originalLength = c.sequenceLength < HOOK_FINDER_MAX_SEQUENCE_BYTES
+                                    ? c.sequenceLength : HOOK_FINDER_MAX_SEQUENCE_BYTES;
                 readOriginalBytes(c.address, (size_t)out->originalLength,
                                   out->originalBytes);
                 return 1;
@@ -734,15 +775,15 @@ int Find(const Request *req, Site *out)
         }
     }
 
-    Candidate *cands = (Candidate *)malloc(sizeof(Candidate) * MAX_CANDIDATES);
+    Candidate *cands = (Candidate *)malloc(sizeof(Candidate) * HOOK_FINDER_MAX_CANDIDATES);
     if (!cands) {
         Fail(req->name, "out of memory allocating the candidate list");
         return 0;
     }
 
-    int total = findCandidates(text, textSize, textRva, cands, MAX_CANDIDATES);
+    int total = findCandidates(text, textSize, textRva, cands, HOOK_FINDER_MAX_CANDIDATES);
 
-    int kept[MAX_CANDIDATES];
+    int kept[HOOK_FINDER_MAX_CANDIDATES];
     int keptCount = 0;
     for (int i = 0; i < total; ++i) {
         Candidate *c = &cands[i];
@@ -764,7 +805,7 @@ int Find(const Request *req, Site *out)
     }
 
     Candidate *c = &cands[kept[0]];
-    int seqLen = c->sequenceLength < MAX_SEQ_BYTES ? c->sequenceLength : MAX_SEQ_BYTES;
+    int seqLen = c->sequenceLength < HOOK_FINDER_MAX_SEQUENCE_BYTES ? c->sequenceLength : HOOK_FINDER_MAX_SEQUENCE_BYTES;
     size_t occ = countOccurrences(text, textSize, c->address, (size_t)seqLen);
     if (occ != 1) {
         Fail(req->name,
@@ -779,12 +820,12 @@ int Find(const Request *req, Site *out)
     out->rva            = c->rva;
     out->addLength      = c->addLength;
     out->sequenceLength = c->sequenceLength;
-    out->baseReg        = operandBaseReg(&c->mem);
-    out->indexReg       = operandIndexReg(&c->mem);
+    out->baseRegister        = operandBaseReg(&c->mem);
+    out->indexRegister       = operandIndexReg(&c->mem);
     out->scale          = operandScale(&c->mem);
     out->displacement   = c->mem.disp;
-    out->addDestReg     = c->addDestReg;
-    out->storeSrcReg    = c->storeSrcReg;
+    out->addDestinationRegister     = c->addDestinationRegister;
+    out->storeSourceRegister    = c->storeSourceRegister;
     out->originalLength = seqLen;
     readOriginalBytes(c->address, (size_t)seqLen, out->originalBytes);
 
@@ -808,7 +849,7 @@ void MarkVerified(const Request *req, const Site *site)
 
     CacheEntry *ce = cacheEntry(req->name);
     if (!ce) {
-        for (int i = 0; i < MAX_HOOKS; ++i) {
+        for (int i = 0; i < HOOK_FINDER_MAX_HOOKS; ++i) {
             if (!global_cache[i].used) {
                 global_cache[i].used = 1;
                 copyName(global_cache[i].name, sizeof(global_cache[i].name), req->name);
@@ -831,12 +872,12 @@ void MarkVerified(const Request *req, const Site *site)
     ce->rva      = site->rva;
     ce->byteLen  = site->originalLength;
     memcpy(ce->bytes, site->originalBytes, (size_t)site->originalLength);
-    ce->baseReg  = site->baseReg;
-    ce->indexReg = site->indexReg;
+    ce->baseRegister  = site->baseRegister;
+    ce->indexRegister = site->indexRegister;
     ce->scale    = site->scale;
     ce->disp     = site->displacement;
-    ce->addDest  = site->addDestReg;
-    ce->storeSrc = site->storeSrcReg;
+    ce->addDest  = site->addDestinationRegister;
+    ce->storeSrc = site->storeSourceRegister;
     ce->addLen   = site->addLength;
     ce->seqLen   = site->sequenceLength;
 
@@ -862,8 +903,7 @@ void Fail(const char *name, const char *fmt, ...)
 
     CacheEntry *ce = cacheEntry(name);
     if (ce) {
-        emitLog("hook_finder [%s]: discarding the cache entry for rva %08X",
-                name, ce->rva);
+        emitLog("hook_finder [%s]: discarding the cache entry", name);
         ce->used = 0;
 
         unsigned char *text = NULL, *imageBase = NULL;
@@ -878,22 +918,9 @@ void Fail(const char *name, const char *fmt, ...)
     emitLog("hook_finder [%s]: hook disabled for this session", name);
 }
 
-/* ------------------------------------------------ find a function by name */
 
-/*
-    Layout used below:
 
-      IMAGE_RUNTIME_FUNCTION_ENTRY  { u32 begin; u32 end; u32 unwind; }
-        sorted by begin, in the exception directory, one per function that
-        has unwind data.
 
-      lea reg, [rip + disp32]  encodes as
-        REX.W 8D /r   with ModRM mod = 00 and rm = 101
-        so the bytes are 48 or 4C, then 8D, then a ModRM whose low 3 bits
-        are 101 and whose top 2 bits are 00, then a signed 32 bit
-        displacement. The target is the address of the next instruction plus
-        that displacement.
-*/
 
 static int sectionsOf(unsigned char *base, IMAGE_SECTION_HEADER **out, int *count)
 {
@@ -906,7 +933,6 @@ static int sectionsOf(unsigned char *base, IMAGE_SECTION_HEADER **out, int *coun
     return 1;
 }
 
-/* The function whose range contains rva, from the exception directory. */
 static int functionRangeFor(unsigned char *base, unsigned int rva,
                             unsigned int *beginOut, unsigned int *endOut)
 {
@@ -932,27 +958,11 @@ static int functionRangeFor(unsigned char *base, unsigned int rva,
     return 0;
 }
 
-/*
-    A function the compiler split keeps each later part as an entry of its own
-    in the exception directory, and that part's unwind information leads back
-    to the entry before it. Followed to its end, the chain arrives at the
-    function's first part, where the function begins. The entry before is
-    reached in one of two ways:
 
-      unwind with bit 0 set       the RVA, less that bit, of the entry itself
-      UNWIND_INFO flag CHAININFO  a copy of the entry, placed after the unwind
-                                  codes: their count rounded up to an even
-                                  number, two bytes each
 
-    UNWIND_INFO: u8 version (bits 0-2) and flags (bits 3-7), u8 prologue size,
-    u8 count of codes, u8 frame register and offset, then the codes.
 
-    The function rva is part of, by the range of its first part. Returns 0 when
-    rva is outside every function, or when the chain leaves the image or does
-    not end within MAX_CHAIN_STEPS.
-*/
-#define UNWIND_FLAG_CHAININFO 0x04
-#define MAX_CHAIN_STEPS       16
+#define HOOK_FINDER_UNWIND_FLAG_CHAININFO 0x04
+#define HOOK_FINDER_MAX_CHAIN_STEPS       16
 
 static int functionStartFor(unsigned char *base, unsigned int rva,
                             unsigned int *beginOut, unsigned int *endOut)
@@ -978,7 +988,7 @@ static int functionStartFor(unsigned char *base, unsigned int rva,
 
     RUNTIME_FUNCTION entry = *part;
     for (int step = 0;; ++step) {
-        if (step >= MAX_CHAIN_STEPS) return 0;
+        if (step >= HOOK_FINDER_MAX_CHAIN_STEPS) return 0;
         const unsigned int unwind = entry.UnwindData;
         unsigned int before = 0;
         if (unwind & 1u) {
@@ -986,7 +996,7 @@ static int functionStartFor(unsigned char *base, unsigned int rva,
         } else {
             if (unwind >= imageSize || imageSize - unwind < 4) return 0;
             const unsigned char *info = base + unwind;
-            if (!((info[0] >> 3) & UNWIND_FLAG_CHAININFO)) break;
+            if (!((info[0] >> 3) & HOOK_FINDER_UNWIND_FLAG_CHAININFO)) break;
             before = unwind + 4u + (((unsigned int)info[2] + 1u) & ~1u) * 2u;
         }
         if (before >= imageSize
@@ -1021,9 +1031,6 @@ int FindFunctionByName(const char *name, const char *signature, FunctionSite *ou
     CacheEntry *ce = cacheEntry(name);
     if (ce && ce->rva && ce->byteLen > 0) {
         unsigned char *addr = imageBase + ce->rva;
-        /* An entry is taken only where the function begins. One written by an
-           earlier loader may hold a later part of a split function; it is
-           searched for again, and the search answers the function's start. */
         unsigned int startRva = 0, startEnd = 0;
         const int atStart = functionStartFor(imageBase, ce->rva, &startRva,
                                              &startEnd)
@@ -1037,8 +1044,8 @@ int FindFunctionByName(const char *name, const char *signature, FunctionSite *ou
             out->fromCache = 1;
             return 1;
         } else {
-            emitLog("hook_finder [%s]: cache entry for rva %08X no longer "
-                    "matches; searching again", name, ce->rva);
+            emitLog("hook_finder [%s]: the cache entry no longer matches; "
+                    "searching again", name);
             ce->used = 0;
         }
     }
@@ -1050,7 +1057,6 @@ int FindFunctionByName(const char *name, const char *signature, FunctionSite *ou
         return 0;
     }
 
-    /* 1. the string, in a readable section that is not code */
     size_t sigLen = strlen(signature);
     unsigned int stringRva = 0;
     size_t found = 0;
@@ -1073,9 +1079,6 @@ int FindFunctionByName(const char *name, const char *signature, FunctionSite *ou
         return 0;
     }
 
-    /* 2. lea instructions that point at it, and the functions they sit in,
-          each counted by where it begins: a reference in a later part of a
-          split function counts as that function and answers its start */
     unsigned int beginRva = 0, endRva = 0, refs = 0, distinct = 0;
     for (int i = 0; i < secCount; ++i) {
         if (!(sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
@@ -1111,10 +1114,6 @@ int FindFunctionByName(const char *name, const char *signature, FunctionSite *ou
     return 1;
 }
 
-/* Records a located function in the cache. The first bytes at rva, read
-   through the source set by SetOriginalBytesSource, or as memory holds them
-   when none is set, are the fingerprint that a later cache hit is checked
-   against. */
 void MarkFunctionVerified(const char *name, const FunctionSite *site)
 {
     HookState *st = stateForHook(name);
@@ -1130,7 +1129,7 @@ void MarkFunctionVerified(const char *name, const FunctionSite *site)
 
     CacheEntry *ce = cacheEntry(name);
     if (!ce) {
-        for (int i = 0; i < MAX_HOOKS; ++i) {
+        for (int i = 0; i < HOOK_FINDER_MAX_HOOKS; ++i) {
             if (!global_cache[i].used) {
                 global_cache[i].used = 1;
                 copyName(global_cache[i].name, sizeof(global_cache[i].name), name);
@@ -1143,11 +1142,11 @@ void MarkFunctionVerified(const char *name, const FunctionSite *site)
 
     int keep = 32;
     if ((unsigned int)keep > site->size) keep = (int)site->size;
-    if (keep > MAX_SEQ_BYTES) keep = MAX_SEQ_BYTES;
+    if (keep > HOOK_FINDER_MAX_SEQUENCE_BYTES) keep = HOOK_FINDER_MAX_SEQUENCE_BYTES;
     ce->rva     = site->rva;
     ce->byteLen = keep;
     readOriginalBytes(site->address, (size_t)keep, ce->bytes);
-    ce->baseReg = -1; ce->indexReg = -1; ce->scale = 1; ce->disp = 0;
+    ce->baseRegister = -1; ce->indexRegister = -1; ce->scale = 1; ce->disp = 0;
     ce->addDest = -1; ce->storeSrc = -1;
     ce->addLen  = keep;
     ce->seqLen  = (int)site->size;
@@ -1171,8 +1170,8 @@ unsigned char *EffectiveAddress(const Site *site,
                                           uint64_t indexValue)
 {
     uint64_t addr = 0;
-    if (site->baseReg >= 0)  addr += baseValue;
-    if (site->indexReg >= 0) addr += indexValue * (uint64_t)(site->scale ? site->scale : 1);
+    if (site->baseRegister >= 0)  addr += baseValue;
+    if (site->indexRegister >= 0) addr += indexValue * (uint64_t)(site->scale ? site->scale : 1);
     addr += (uint64_t)site->displacement;
     return (unsigned char *)addr;
 }

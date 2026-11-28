@@ -1,10 +1,53 @@
-; loadorder.txt - the order plugins load in
+; loadorder.txt - the order the mods load in
 ;
-; One plugin per line, named by its mod folder or by its DLL's file name.
-; Listed plugins load first, in this order; the rest load after them, sorted by
-; DLL file name.
+; One mod per line, the first line loading first:
+; - an .asi mod: an .asi file in a folder in Mods, loaded as the game
+;   starts, before the game's own start-up, named by its folder in Mods or
+;   by the .asi file's name, capitals and small letters alike. An .asi that
+;   exports Init is one of the loader's own plugins: it is loaded then too,
+;   and its Init is called with the plugins, in this list's order.
+; - a plugin: a DLL in a folder in Mods, named by the DLL's file name,
+;   capitals and small letters alike, and loaded once the game's code is
+;   in place. A folder may hold several plugins, each on its own line: the
+;   folder's first DLL by file name, and each other DLL in it that exports
+;   Init. A line naming a folder places there all of that folder's plugins
+;   that have no line of their own, together, in file-name order.
+; - an archive: any file under Mods whose name ends in .psarc, outside
+;   Mods\Loose Files and any folder named disabled, named by its file name
+;   alone, spelled exactly as the file is named, capitals included.
+;   Archives of the same name in different folders share one place.
+; - a loose-file mod: a folder in Mods\Loose Files laid out as the game's
+;   build\pc\main folder, named by that folder's name, capitals and small
+;   letters alike. Its files are packed into an archive at the game's
+;   start; in The Last of Us Part II its movie1 files are served as they are.
 ;
-; Lines beginning with ; or # are ignored.
+; Each kind loads in the order this list gives it. Archives and loose-file
+; mods are one kind, mounted in turn: where two of them hold the same file,
+; the one later in the list is used, but a loose file identical to the
+; game's is never used. Shared Edits, the copies of game files that .asi
+; mods write (Mods\Loose Files\Shared Edits), is always used last, wherever
+; its line stands.
+;
+; A mod the loader loads that this list does not name is added to its end
+; at the game's start, before it loads: an .asi mod or a plugin by its file
+; name, an archive by its file name, a loose-file mod by its folder's name.
+; Several of one kind added at one start are added together, in
+; alphabetical order, capitals and small letters alike.
+;
+; The Last of Us Part II with ND Mod Loader installed: the archives in this
+; list and MountOrder in ND Mod Loader's modloader.ini (in its own folder in
+; Mods, or in the game's folder where it was installed there) are kept in
+; the same order. A change to either is copied into the other at the game's
+; start and while the game runs; where MountOrder names no archive, or
+; modloader.ini is new, the archives in this list are copied into it. While
+; ND Mod Loader runs, it mounts the archives, in MountOrder's order; the
+; loader mounts the loose-file mods, in this list's order, after all of
+; those archives, and Shared Edits last. The loader writes the last two
+; lines of this file, which record the archive order both held when they
+; last matched and when that modloader.ini was made.
+;
+; An empty file is written afresh with these lines. Lines beginning with ;
+; or # are ignored.
 
 mod_menu_framework.dll
-inventory_and_pickups_modifier.dll
+it_was_all_just_lying_there.dll
